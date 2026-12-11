@@ -1,0 +1,47 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: C++ core (native)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: clang++ -std=c++17 -O2 -o test_core tests/test_core.cpp core/margin.cpp
+      - name: Test
+        run: ./test_core
+      - name: Build the command line tool
+        run: clang++ -std=c++17 -O2 -o margin cli/main.cpp core/margin.cpp
+      - name: Run the command line tool on the samples
+        run: |
+          ./margin docs/samples/margin-circle.xyz
+          ./margin docs/samples/margin-dense.xyz --diameter 0.6 --json
+
+  wasm:
+    name: C++ core (WebAssembly)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install lld for wasm-ld
+        run: sudo apt-get update && sudo apt-get install -y lld
+      - name: Build wasm
+        run: |
+          clang++ --target=wasm32 -std=c++17 -O2 -ffreestanding -fno-exceptions -fno-rtti -nostdlib \
+            -Wl,--no-entry -Wl,--export-all -Wl,--export-memory \
+            -o docs/margin.wasm core/margin.cpp
+      - name: Test the wasm module
+        run: node --test tests/*.test.mjs

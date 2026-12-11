@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Margin Check — core tests</title>
+<meta name="robots" content="noindex" />
+<style>
+  body { margin: 0; padding: 28px; background: #0b1220; color: #e6edf3; font: 15px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  h1 { font: 600 20px/1.3 Inter, system-ui, sans-serif; margin: 0 0 4px; }
+  p { color: #93a2b8; margin: 0 0 18px; font-family: Inter, system-ui, sans-serif; }
+  ol { padding-left: 22px; }
+  li { margin: 4px 0; }
+  .pass { color: #3fd6a8; }
+  .fail { color: #ff7b72; }
+  #summary { font-weight: 700; margin-top: 16px; }
+  #summary.fail { color: #ff7b72; }
+  #summary.pass { color: #3fd6a8; }
+</style>
+</head>
+<body>
+<h1>Margin Check core — browser tests</h1>
+<p>The same C++ core that the app uses, loaded from margin.wasm, plus the shipped samples.</p>
+<ol id="out"></ol>
+<div id="summary">running…</div>
+
+<script src="wasm.js"></script>
+<script>
+(function () {
+  'use strict';
+  const out = document.getElementById('out');
+  const summaryEl = document.getElementById('summary');
+  let passed = 0, failed = 0;
+
+  function check(ok, text) {
+    const li = document.createElement('li');
+    li.className = ok ? 'pass' : 'fail';
+    li.textContent = (ok ? 'PASS ' : 'FAIL ') + text;
+    out.appendChild(li);
+    if (ok) passed++; else failed++;
+  }
+
+  const enc = (s) => new TextEncoder().encode(s);
+
+  function load(url) {
+    return fetch(url).then(function (r) {
+      if (!r.ok) throw new Error('cannot fetch ' + url);
+      return r.arrayBuffer();
+    }).then(function (b) { return new Uint8Array(b); });
+  }
+
+  // Signed volume of the exported STL: positive when the faces point outwards.
+  function stlVolume(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const n = dv.getUint32(80, true);
+    let v = 0;
+    for (let t = 0; t < n; t++) {
+      const o = 84 + t * 50 + 12;
+      const ax = dv.getFloat32(o, true), ay = dv.getFloat32(o + 4, true), az = dv.getFloat32(o + 8, true);
+      const bx = dv.getFloat32(o + 12, true), by = dv.getFloat32(o + 16, true), bz = dv.getFloat32(o + 20, true);
+      const cx = dv.getFloat32(o + 24, true), cy = dv.getFloat32(o + 28, true), cz = dv.getFloat32(o + 32, true);
+      v += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6;
+    }
+    return { volume: v, triangles: n };
+  }
+
+  MarginCheckCore.load('margin.wasm').then(function (core) {
+    function run(text) {
+      core.load(enc(text));
+      return core.read(0.4);
+    }
+
+    const square = run('0 0 0\n10 0 0\n10 10 0\n0 10 0\n');
+    check(square.points === 4, 'square has 4 points');
+    check(Math.abs(square.length - 40) < 0.01, 'square loop is 40 mm, got ' + square.length.toFixed(3));
+    check(!square.ordered, 'square keeps the given order');
+    check(!square.closed, 'square is closed by the tool');
+    check(square.triangles > 0, 'square builds a tube');
+
+    const counted = run('4\n0 0 0 10 0 0 10 10 0 0 10 0\n');
+    check(counted.points === 4, 'a count line and one line of points parse');
+
+    const closed = run('0 0 0\n10 0 0\n10 10 0\n0 10 0\n0 0 0\n');
+    check(closed.closed && Math.abs(closed.length - 40) < 0.01, 'a repeated first point closes the loop at 40 mm');
+
+    const commented = run('# tooth 14\n0 0 0\n10 0 0\n10 10 0\n0 10 0\n');
+    check(commented.points === 4, 'a comment line is ignored');
+
+    // A shuffled circle: 64 points, r = 5.
+    let cloud = '';
+    for (let i = 0; i < 64; i++) {
+      const k = (i * 37) % 64;
+      const a = 2 * Math.PI * k / 64;
+      cloud += (5 * Math.cos(a)).toFixed(5) + ' ' + (5 * Math.sin(a)).toFixed(5) + ' 0\n';
+    }
+    const circle = run(cloud);
+    check(circle.points === 64, 'the shuffled circle keeps every point');
+    check(circle.ordered, 'the shuffled circle is sorted');
+    check(Math.abs(circle.length - 2 * Math.PI * 5) < 0.1, 'the sorted circle is 2 pi r, got ' + circle.length.toFixed(3));
+
+    const stl = core.stl(0.4);
+    const read = stlVolume(stl);
+    check(stl.byteLength === 84 + circle.triangles * 50, 'the STL length matches the triangle count');
+    check(read.triangles === circle.triangles, 'the STL header counts the triangles');
+    check(read.volume > 0, 'the tube faces point outwards, volume ' + read.volume.toFixed(3) + ' mm3');
+
+    const wide = core.stl(0.8);
+    check(stlVolume(wide).volume > read.volume * 3.5, 'a 0.8 mm tube is wider than a 0.4 mm one');
+
+    let rejected = false;
+    try { core.load(enc('hello world')); } catch (e) { rejected = true; }
+    check(rejected, 'text without numbers is rejected with a message');
+
+    return load('samples/margin-circle.xyz').then(function (bytes) {
+      core.load(bytes);
+      const s = core.read(0.4);
+      check(s.points === 48, 'the shipped sample has 48 points');
+      check(Math.abs(s.length - 27.31) < 0.05, 'the shipped sample is 27.31 mm around, got ' + s.length.toFixed(2));
+      check(s.closed, 'the shipped sample is a closed loop');
+    });
+  }).then(function () {
+    summaryEl.textContent = passed + ' passed, ' + failed + ' failed';
+    summaryEl.className = failed ? 'fail' : 'pass';
+    document.title = (failed ? 'FAILED' : 'ALL PASS') + ' — Margin Check tests';
+  }).catch(function (err) {
+    check(false, 'core loads: ' + err.message);
+    summaryEl.textContent = passed + ' passed, ' + failed + ' failed';
+    summaryEl.className = 'fail';
+    document.title = 'FAILED — Margin Check tests';
+  });
+})();
+</script>
+</body>
+</html>
